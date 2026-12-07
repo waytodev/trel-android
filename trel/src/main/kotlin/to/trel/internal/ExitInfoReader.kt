@@ -11,16 +11,25 @@ import to.trel.TrelEvent
  * API 30+: reads `ApplicationExitInfo` for the previous process and synthesizes exception events
  * for system-detected ANRs (`REASON_ANR`, with the ANR trace) and native crashes
  * (`REASON_CRASH_NATIVE`, API 31+ tombstone). Exits are deduplicated by timestamp in prefs.
+ *
+ * Low-memory and signal kills are only reported when the process was visible to the user. The
+ * system routinely ends cached background processes this way; that is not a crash (Play's
+ * Android vitals does not count it either), so those exits are dropped.
  */
 internal object ExitInfoReader {
     private const val PREFS = "to.trel.exitinfo"
     private const val KEY_LAST_TS = "last_exit_ts"
     private const val MAX_TRACE_BYTES = 64 * 1024
 
-    fun report(context: Context, trel: Trel) {
-        if (Build.VERSION.SDK_INT < 30) return
+    /**
+     * Reports exits since the last launch. Returns true when one of them ended the previous
+     * process in a way that counts as a crash, so its session can be marked `crashed`.
+     */
+    fun report(context: Context, trel: Trel, previousSessionId: String?): Boolean {
+        if (Build.VERSION.SDK_INT < 30) return false
+        var crashed = false
         runCatching {
-            val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return
+            val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return false
             val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             val lastTs = prefs.getLong(KEY_LAST_TS, 0L)
             val exits = am.getHistoricalProcessExitReasons(context.packageName, 0, 10)
@@ -28,25 +37,36 @@ internal object ExitInfoReader {
             for (exit in exits) {
                 if (exit.timestamp <= lastTs) continue
                 if (exit.timestamp > newest) newest = exit.timestamp
-                when (exit.reason) {
-                    ApplicationExitInfo.REASON_ANR -> emit(trel, exit, "ANR", "anr", exit.description ?: "Application Not Responding")
-                    ApplicationExitInfo.REASON_CRASH_NATIVE -> emit(trel, exit, "NativeCrash", "native", exit.description ?: "Native crash")
-                    ApplicationExitInfo.REASON_LOW_MEMORY -> emit(trel, exit, "OutOfMemory", "oom", exit.description ?: "Low memory")
-                    ApplicationExitInfo.REASON_SIGNALED,
-                    ApplicationExitInfo.REASON_EXCESSIVE_RESOURCE_USAGE,
-                    -> emit(trel, exit, "Watchdog", "watchdog", exit.description ?: "Process killed")
+                val emitted = when (exit.reason) {
+                    ApplicationExitInfo.REASON_ANR -> emit(trel, exit, previousSessionId, "ANR", "anr", exit.description ?: "Application Not Responding")
+                    ApplicationExitInfo.REASON_CRASH_NATIVE -> emit(trel, exit, previousSessionId, "NativeCrash", "native", exit.description ?: "Native crash")
+                    ApplicationExitInfo.REASON_LOW_MEMORY ->
+                        wasVisible(exit) && emit(trel, exit, previousSessionId, "OutOfMemory", "oom", exit.description ?: "Killed for low memory while in the foreground")
+                    ApplicationExitInfo.REASON_SIGNALED ->
+                        wasVisible(exit) && emit(trel, exit, previousSessionId, "Watchdog", "watchdog", exit.description ?: "Process killed")
+                    ApplicationExitInfo.REASON_EXCESSIVE_RESOURCE_USAGE ->
+                        emit(trel, exit, previousSessionId, "Watchdog", "watchdog", exit.description ?: "Killed for excessive resource usage")
                     // REASON_CRASH (Java) is already captured by CrashHandler before the process died.
-                    else -> Unit
+                    else -> false
                 }
+                if (!emitted) Trel.debug("exit ignored: reason=${exit.reason} importance=${exit.importance}")
+                crashed = crashed || emitted
             }
             if (newest != lastTs) prefs.edit().putLong(KEY_LAST_TS, newest).apply()
         }.onFailure { Trel.debug("exit info read failed: $it") }
+        return crashed
     }
 
-    private fun emit(trel: Trel, exit: ApplicationExitInfo, type: String, mechanism: String, message: String) {
+    /** Foreground, foreground service or visible: the user could see the process die. */
+    private fun wasVisible(exit: ApplicationExitInfo): Boolean =
+        exit.importance <= ActivityManager.RunningAppProcessInfo.IMPORTANCE_VISIBLE
+
+    private fun emit(trel: Trel, exit: ApplicationExitInfo, previousSessionId: String?, type: String, mechanism: String, message: String): Boolean {
         val trace = readTrace(exit)
         val attrs = trel.baseAttributes(null)
         attrs.remove(Attr.BREADCRUMBS) // breadcrumbs belong to this launch, not the dead process
+        // The exit belongs to the process (and session) that died, not to this launch.
+        if (previousSessionId != null) attrs[Attr.SESSION_ID] = previousSessionId
         attrs["trel.exit.reason"] = exit.reason
         attrs["trel.exit.importance"] = exit.importance
         attrs["trel.exit.pss_kb"] = exit.pss
@@ -60,7 +80,7 @@ internal object ExitInfoReader {
             attributes = attrs,
         )
         trel.enqueueEvent(event, fatal = true, sync = false)
-        trel.session.markCrashed()
+        return true
     }
 
     /** ANR trace / tombstone text, trimmed to the interesting part (first 64 KB). */

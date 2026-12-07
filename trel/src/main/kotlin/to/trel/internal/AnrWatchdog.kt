@@ -10,14 +10,20 @@ import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Main-thread watchdog for API < 30 (and as a fast path everywhere): posts a tick to the main
- * looper every second; if the tick has not run within [timeoutMs] the main thread is stalled and
- * an `ANR` event (mechanism `anr`) is reported once with the main thread's stack. The next report
- * waits for the main thread to recover so one stall produces one event.
+ * looper and checks every second whether it ran; if it has not run within [timeoutMs] while the
+ * app is in the foreground, the main thread is stalled and an `ANR` event (mechanism `anr`) is
+ * reported once with the main thread's stack. The next report waits for the main thread to
+ * recover so one stall produces one event. Time the process spends backgrounded or suspended
+ * never counts: the wait restarts when the app is backgrounded or the watchdog oversleeps.
  */
 internal class AnrWatchdog(private val trel: Trel, private val timeoutMs: Long) : Thread("trel-anr-watchdog") {
     private val main = Handler(Looper.getMainLooper())
-    private val lastTick = AtomicLong(SystemClock.uptimeMillis())
-    private val tick = Runnable { lastTick.set(SystemClock.uptimeMillis()) }
+
+    /** Generation of the last tick the main thread ran; compared with the one awaited. */
+    private val serviced = AtomicLong(0)
+    private var generation = 0L
+    private var awaiting = false
+    private var postedAt = 0L
 
     @Volatile
     private var reported = false
@@ -26,21 +32,50 @@ internal class AnrWatchdog(private val trel: Trel, private val timeoutMs: Long) 
         isDaemon = true
     }
 
+    private fun postTick() {
+        val g = ++generation
+        postedAt = SystemClock.uptimeMillis()
+        awaiting = true
+        main.post { serviced.set(g) }
+    }
+
+    private fun reset() {
+        awaiting = false
+        reported = false
+    }
+
     override fun run() {
         while (!isInterrupted) {
             try {
-                lastTick.set(SystemClock.uptimeMillis())
-                main.post(tick)
-                sleep(1_000)
-                if (Debug.isDebuggerConnected() || Debug.waitingForDebugger()) continue
-                val stalled = SystemClock.uptimeMillis() - lastTick.get()
-                if (stalled >= timeoutMs) {
-                    if (!reported) {
-                        reported = true
-                        report(stalled)
-                    }
-                } else {
-                    reported = false
+                if (!awaiting) postTick()
+                val sleptFrom = SystemClock.uptimeMillis()
+                sleep(INTERVAL_MS)
+                val now = SystemClock.uptimeMillis()
+                if (Debug.isDebuggerConnected() || Debug.waitingForDebugger()) {
+                    reset()
+                    continue
+                }
+                // A backgrounded app is often frozen (cached-app freezer): uptime keeps running
+                // while neither thread does, and on thaw the watchdog can wake before the main
+                // thread has run the tick. Only a foreground main thread can be "not responding".
+                if (!trel.lifecycle.isForeground) {
+                    reset()
+                    continue
+                }
+                // The watchdog itself overslept, so this process was suspended rather than the main
+                // thread stalled. Start over with a fresh tick; a real hang misses that one too.
+                if (now - sleptFrom > INTERVAL_MS + OVERSLEEP_SLACK_MS) {
+                    reset()
+                    continue
+                }
+                if (serviced.get() == generation) {
+                    reset()
+                    continue
+                }
+                val stalled = now - postedAt
+                if (stalled >= timeoutMs && !reported) {
+                    reported = true
+                    report(stalled)
                 }
             } catch (_: InterruptedException) {
                 return
@@ -88,5 +123,10 @@ internal class AnrWatchdog(private val trel: Trel, private val timeoutMs: Long) 
             )
         }
         return arr.toString().take(48 * 1024)
+    }
+
+    private companion object {
+        const val INTERVAL_MS = 1_000L
+        const val OVERSLEEP_SLACK_MS = 2_000L
     }
 }

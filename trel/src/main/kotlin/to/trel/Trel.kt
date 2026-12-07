@@ -92,8 +92,8 @@ object Trel {
 
         // Previous-run artifacts first: crash envelopes are already on disk; `crashed` session
         // signal and ApplicationExitInfo (ANR / native) reports get synthesized here.
-        session.reportPreviousRun(queue)
-        if (options.enableAnr) ExitInfoReader.report(app, this)
+        val exitCrashed = options.enableAnr && ExitInfoReader.report(app, this, session.previousRunId)
+        session.reportPreviousRun(queue, exitCrashed)
         session.start(queue)
 
         CrashHandler.install(this)

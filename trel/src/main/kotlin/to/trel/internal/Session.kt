@@ -14,10 +14,16 @@ internal class Session(context: Context, private val resource: Resource) {
     val id: String = UUID.randomUUID().toString()
     private val errored = AtomicBoolean(false)
 
-    /** Emits `crashed` for the previous session if it ended in a crash / ANR; then rotates markers. */
-    fun reportPreviousRun(queue: Queue) {
-        val previousId = prefs.getString(KEY_SESSION_ID, null)
-        val crashed = prefs.getBoolean(KEY_CRASHED, false) || queue.hasCrashEnvelope()
+    /** Session id of the previous launch, read before [reportPreviousRun] rotates it. */
+    val previousRunId: String? = prefs.getString(KEY_SESSION_ID, null)
+
+    /**
+     * Emits `crashed` for the previous session if it ended in a crash / ANR (including one only
+     * the system recorded, [exitCrashed]); then rotates markers.
+     */
+    fun reportPreviousRun(queue: Queue, exitCrashed: Boolean = false) {
+        val previousId = previousRunId
+        val crashed = exitCrashed || prefs.getBoolean(KEY_CRASHED, false) || queue.hasCrashEnvelope()
         if (previousId != null && crashed) {
             queue.enqueueLog(Otlp.sessionRecord(previousId, "crashed", null, System.currentTimeMillis()))
         }
